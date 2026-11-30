@@ -278,4 +278,20 @@ describe("readWavSlice", () => {
     expect(slice.readUInt32LE(40)).toBe(0);
     expect(slice.length).toBe(44);
   });
+
+  it("drops an incomplete trailing sample when a truncated WAV has unaligned dataBytes", async () => {
+    // 44-byte header + 31 999 PCM bytes (15 999 whole 2-byte frames = 31 998 bytes, plus 1 orphan byte).
+    const truncated = wavFromPcm(audio).subarray(0, 44 + 31_999);
+    const { path, info } = await setup(truncated);
+    expect(info.dataBytes).toBe(31_999);
+
+    // 0.5 s at 16 kHz mono starts at byte 16 000; aligned end clamps to 31 998 (7 999 frames = 15 998 bytes).
+    const tail = await readWavSlice(path, info, 0.5, 1);
+    expect(tail.readUInt32LE(40)).toBe(15_998);
+    expect(tail.subarray(44)).toEqual(audio.subarray(16_000, 31_998));
+
+    const orphan = await readWavSlice(path, info, 15_999 / 16_000, 0.5);
+    expect(orphan.readUInt32LE(40)).toBe(0);
+    expect(orphan.length).toBe(44);
+  });
 });
