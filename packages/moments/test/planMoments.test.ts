@@ -827,3 +827,181 @@ describe("flare pointer coordinates", () => {
     expect(flare).toMatchObject({ timestamp_ms: 620, frame_at_ms: 2881, x: 0.6, y: 0.2 });
   });
 });
+
+describe("boundInteractions property tests", () => {
+  type Event = LocalMomentInput["interactions"][number];
+
+  function createRng(seed: number) {
+    let state = seed >>> 0;
+    const next = () => {
+      state = (state * 1103515245 + 12345) % 2 ** 31;
+      return state / 2 ** 31;
+    };
+    const pick = (n: number) => Math.floor(next() * n);
+    return { next, pick };
+  }
+
+  function isSubsequence<T>(source: readonly T[], candidate: readonly T[]): boolean {
+    let j = 0;
+    for (let i = 0; i < source.length && j < candidate.length; i++) {
+      if (source[i] === candidate[j]) j++;
+    }
+    return j === candidate.length;
+  }
+
+  function isControlEvent(e: Event): boolean {
+    return (e.kind === "key_down" || e.kind === "key_up") && (e.key_code === 59 || e.key_code === 62);
+  }
+
+  function generateStream(seed: number, length: number, includeChords: boolean): Event[] {
+    const { pick } = createRng(seed);
+    const events: Event[] = [];
+    let t = 0;
+    let heldControl = false;
+    for (let i = 0; i < length; i++) {
+      t += pick(5) === 0 ? -pick(10) : pick(40);
+      if (t < 0) t = 0;
+      const roll = pick(10);
+      if (roll < 4) {
+        events.push({ kind: "move", time_ms: t, x: pick(1920), y: pick(1080) });
+      } else if (roll < 6) {
+        events.push({ kind: "scroll", time_ms: t, x: pick(1920), y: pick(1080), delta_x: 0, delta_y: pick(200) - 100 });
+      } else if (roll === 6) {
+        events.push(
+          pick(2) === 0
+            ? { kind: "annotation", time_ms: t, active: pick(2) === 0 }
+            : { kind: "annotation", time_ms: t },
+        );
+      } else if (roll === 7) {
+        const button = 1 + pick(3);
+        events.push({ kind: pick(2) === 0 ? "down" : "up", time_ms: t, x: pick(1920), y: pick(1080), button });
+      } else if (roll === 8) {
+        const ctrl = pick(2) === 0 ? 59 : 62;
+        const kind = heldControl && pick(2) === 0 ? "key_up" : "key_down";
+        heldControl = kind === "key_down";
+        events.push({ kind, time_ms: t, key_code: ctrl });
+      } else {
+        const key_code = includeChords ? pick(70) : pick(2) === 0 ? 59 : 62;
+        events.push({ kind: pick(2) === 0 ? "key_down" : "key_up", time_ms: t, key_code });
+      }
+    }
+    return events;
+  }
+
+  it("returns empty input unchanged", () => {
+    const empty: Event[] = [];
+    expect(boundInteractions(empty, 0)).toBe(empty);
+    expect(boundInteractions(empty, 10)).toBe(empty);
+  });
+
+  it("preserves length limits, order, reference identity under limit, priority, and Control/annotation events across hundreds of seeds", () => {
+    const failures: string[] = [];
+
+    for (let seed = 1; seed <= 300; seed++) {
+      const { pick } = createRng(seed * 7919);
+      const length = seed % 25 === 0 ? 1500 + pick(1000) : 20 + pick(240);
+      const includeChords = seed % 2 === 0;
+      const events = generateStream(seed, length, includeChords);
+      const snapshot = [...events];
+
+      // Under and at limit: exact same array reference, unchanged.
+      for (const underLimit of [events.length, events.length + 1]) {
+        const out = boundInteractions(events, underLimit);
+        if (out !== events) failures.push(`seed ${seed}, limit ${underLimit}: did not return original reference`);
+      }
+
+      // Over-limit budgets including 0, small, and partial budgets.
+      const pinned = events.filter((e) => e.kind === "annotation" || isControlEvent(e));
+      const candidates = [0, 1, Math.max(1, Math.floor(events.length / 4)), Math.max(1, Math.floor(events.length / 2)), events.length - 1];
+      if (pinned.length > 0 && pinned.length < events.length) candidates.push(pinned.length, Math.min(events.length - 1, pinned.length + 5));
+
+      for (const limit of candidates) {
+        const bounded = boundInteractions(events, limit);
+
+        if (bounded.length > limit) {
+          failures.push(`seed ${seed}, limit ${limit}: length ${bounded.length} > limit`);
+          continue;
+        }
+        if (!isSubsequence(events, bounded)) {
+          failures.push(`seed ${seed}, limit ${limit}: did not preserve original order`);
+          continue;
+        }
+        if (limit === 0 && bounded.length !== 0) {
+          failures.push(`seed ${seed}, limit 0: expected empty result`);
+          continue;
+        }
+
+        // Priority cascade: if any move survived, every scroll must have survived.
+        const keptSet = new Set(bounded);
+        const movesKept = bounded.some((e) => e.kind === "move");
+        if (movesKept && events.some((e) => e.kind === "scroll" && !keptSet.has(e))) {
+          failures.push(`seed ${seed}, limit ${limit}: dropped a scroll while keeping a move`);
+        }
+
+        // When non-edge events (scroll + move) can fill remaining room after kept edges, budget must be filled.
+        const edgeKinds = new Set(["down", "up", "key_down", "key_up", "annotation"]);
+        const nonEdgeCount = events.filter((e) => !edgeKinds.has(e.kind)).length;
+        const keptEdgesCount = bounded.filter((e) => edgeKinds.has(e.kind)).length;
+        const expectedMin = Math.min(limit, keptEdgesCount + nonEdgeCount);
+        if (bounded.length < expectedMin) {
+          failures.push(`seed ${seed}, limit ${limit}: underfilled (${bounded.length} < ${expectedMin})`);
+        }
+
+        // Non-Control chords share the kept-edge pool in thinEdges; without competing chords,
+        // every Control key event (59, 62) and annotation must survive whenever they alone fit.
+        if (!includeChords && pinned.length <= limit) {
+          for (const e of pinned) {
+            if (!keptSet.has(e)) {
+              failures.push(`seed ${seed}, limit ${limit}: dropped Control/annotation when they fit`);
+              break;
+            }
+          }
+        }
+
+        // Deterministic on repeat calls.
+        if (boundInteractions(events, limit).some((e, idx) => e !== bounded[idx])) {
+          failures.push(`seed ${seed}, limit ${limit}: non-deterministic`);
+        }
+      }
+
+      // Input array not mutated.
+      if (events.length !== snapshot.length || events.some((e, idx) => e !== snapshot[idx])) {
+        failures.push(`seed ${seed}: mutated input array`);
+      }
+    }
+
+    expect(failures.slice(0, 10)).toEqual([]);
+  });
+
+  it("samples moves, scrolls, and excess annotations evenly across the timeline rather than truncating", () => {
+    const kinds = ["move", "scroll", "annotation"] as const;
+    for (let seed = 1; seed <= 120; seed++) {
+      const { pick } = createRng(seed * 104729);
+      const total = 100 + pick(400);
+      const kind = kinds[seed % kinds.length];
+      const events: Event[] = Array.from({ length: total }, (_, i) =>
+        kind === "move"
+          ? { kind, time_ms: i * 16, x: i, y: i }
+          : kind === "scroll"
+            ? { kind, time_ms: i * 16, x: i, y: i, delta_x: 0, delta_y: 10 }
+            : { kind, time_ms: i * 16, active: i % 2 === 0 },
+      );
+      const limit = 5 + pick(Math.floor(total / 3));
+      const bounded = boundInteractions(events, limit);
+
+      expect(bounded).toHaveLength(limit);
+      expect(isSubsequence(events, bounded)).toBe(true);
+
+      const indices = bounded.map((e) => events.indexOf(e));
+      const minStep = Math.floor(total / limit);
+      const maxStep = Math.ceil(total / limit);
+      expect(indices[0]).toBe(0);
+      expect(indices[indices.length - 1]).toBeGreaterThanOrEqual(total - maxStep);
+      for (let i = 1; i < indices.length; i++) {
+        const gap = indices[i] - indices[i - 1];
+        expect(gap).toBeGreaterThanOrEqual(minStep);
+        expect(gap).toBeLessThanOrEqual(maxStep);
+      }
+    }
+  });
+});
